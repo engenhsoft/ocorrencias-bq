@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { compareReleaseVersions, incompatibleActions, REMOTE_WRITES } from '../api.js';
-import { API_CONTRACT, classifyCompatibility } from '../release-compatibility.js';
+import { API_CONTRACT, classifyCompatibility, createCompatibilityView } from '../release-compatibility.js';
 import { canQueueRetry } from '../sync-queue.js';
 import { RECORD_STATUS } from '../core.js';
 
@@ -105,4 +105,36 @@ test('política numérica e negociada bloqueia todas as mutações críticas da 
   assert.equal(classifyCompatibility({ client, backend: { compatibility }, assets: [client.version] }).state, 'ATUALIZAÇÃO NECESSÁRIA');
   assert.equal(classifyCompatibility({ client, backend: null, assets: [client.version] }).state, 'VERSÃO NÃO CONFIRMADA');
   assert.equal(c.desativarAtualizacaoObrigatoriaBQ().mandatoryUpdate, false);
+});
+
+test('reconexão ou novo worker solicita nova política mesmo com consulta em curso', async t => {
+  const element = { addEventListener() {}, replaceChildren() {} };
+  const dialog = { querySelector: () => element };
+  const response = value => new Response(JSON.stringify(value), { status: 200 });
+  const release = { latestVersion: '2026.11.30.9', minimumSupportedVersion: '2026.11.30.9', mandatoryUpdate: true };
+  const health = policy => ({ ok: true, version: '2026.11.30.1', contract: API_CONTRACT, compatibility: {
+    schema: 1, acceptedContracts: [API_CONTRACT], localSchemas: [1], operationContracts: {}, release: policy
+  } });
+  const before = Object.fromEntries(['fetch', 'navigator', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  t.after(() => Object.entries(before).forEach(([key, descriptor]) => {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else delete globalThis[key];
+  }));
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } });
+  globalThis.document = { querySelector: () => dialog, querySelectorAll: () => [], createElement: () => ({}) };
+  let calls = 0, finish;
+  const initial = new Promise(resolve => { finish = resolve; });
+  globalThis.fetch = url => {
+    if (String(url).includes('release-info.json')) return Promise.resolve(response({ version: release.latestVersion, contract: API_CONTRACT }));
+    return ++calls === 1 ? initial : Promise.resolve(response(health(release)));
+  };
+  const view = createCompatibilityView({ schema: 1, onUpdate() {} });
+  const opening = view.check();
+  const reconnect = view.check(true);
+  const newWorker = view.check(true);
+  finish(response(health(null)));
+  assert.equal((await opening).mandatory, false);
+  assert.equal((await reconnect).mandatory, true);
+  assert.equal((await newWorker).mandatory, true);
+  assert.equal(calls, 2);
 });

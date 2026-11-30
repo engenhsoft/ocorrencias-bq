@@ -54,7 +54,7 @@ export function createCompatibilityView({ schema, onUpdate, onChecked }) {
   const update = dialog.querySelector('#compatibilityUpdate');
   const buttons = [...document.querySelectorAll('[data-compatibility]')];
   const client = { version: APP_VERSION, contract: API_CONTRACT, schema };
-  let pending = null, checkedAt = 0, waiting = null, last = null;
+  let pending = null, refreshAfterPending = null, checkedAt = 0, waiting = null, last = null;
   const assets = [...document.querySelectorAll('script[src*="/app.js?"], link[href*="/styles.css?"]')]
     .map(element => new URL(element.src || element.href).searchParams.get('v'));
   const draw = () => {
@@ -80,7 +80,16 @@ export function createCompatibilityView({ schema, onUpdate, onChecked }) {
     update.hidden = !waiting && !last?.mandatory && !newerRelease(last?.worker, client.version);
   };
   async function check(force = false) {
-    if (pending) return pending;
+    if (pending) {
+      if (!force) return pending;
+      if (!refreshAfterPending) {
+        refreshAfterPending = pending.catch(() => null).then(() => {
+          refreshAfterPending = null;
+          return check(true);
+        });
+      }
+      return refreshAfterPending;
+    }
     if (!force && Date.now() - checkedAt < 300000) return last;
     checkedAt = Date.now();
     const task = (async () => {
