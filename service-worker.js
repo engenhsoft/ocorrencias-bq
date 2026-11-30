@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'ocorrencias-bq-';
-const WORKER_VERSION = '2026.11.26.3';
+const WORKER_VERSION = '2026.11.30.1';
 const CACHE_NAME = `${CACHE_PREFIX}${WORKER_VERSION}`;
 const versioned = (path) => `${path}?v=${WORKER_VERSION}`;
 const APP_SHELL = [
@@ -41,6 +41,9 @@ async function precacheAppShell() {
     if (asset === './' || asset === './index.html' || (/\.js\?/.test(asset) && asset !== versioned('./config.js'))) {
       const versions = [...(await response.clone().text()).matchAll(/(?:\?v=|APP_VERSION = ')(\d{4}\.\d{2}\.\d{2}\.\d+)/g)].map(match => match[1]);
       if (!versions.length || versions.some(version => version !== WORKER_VERSION)) throw new Error('Assets de releases diferentes; atualização adiada.');
+    }
+    if (asset === versioned('./styles.css') && !(await response.clone().text()).startsWith(`/* Release ${WORKER_VERSION} */`)) {
+      throw new Error('Folha de estilos de outra versão; atualização adiada.');
     }
     await cache.put(request, response);
   }));
@@ -119,6 +122,6 @@ self.addEventListener('fetch', (event) => {
 });
 
 self.addEventListener('message', (event) => {
-  if (event.data?.type === 'SKIP_WAITING') self.skipWaiting();
+  if (event.data?.type === 'SKIP_WAITING' && (!event.data.version || event.data.version === WORKER_VERSION)) event.waitUntil(self.skipWaiting());
   if (event.data?.type === 'GET_VERSION') event.ports[0]?.postMessage({ version: WORKER_VERSION });
 });

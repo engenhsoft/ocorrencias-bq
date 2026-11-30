@@ -1,4 +1,6 @@
 {
-  "version": "2026.11.26.3",
-  "contract": "OCORRENCIAS-BQ-CORRECTION-PERSISTENCE-v12"
+  "version": "2026.11.30.1",
+  "contract": "OCORRENCIAS-BQ-CORRECTION-PERSISTENCE-v12",
+  "buildId": "2026-11-30-integridade-conferencia",
+  "localSchema": 1
 }

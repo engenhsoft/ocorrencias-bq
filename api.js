@@ -1,5 +1,5 @@
-import { correctionConfirmationMatches } from './core.js?v=2026.11.26.3';
-import { API_ENDPOINT, MATERIAL_CATALOG_SOURCE } from './config.js?v=2026.11.26.3';
+import { correctionConfirmationMatches } from './core.js?v=2026.11.30.1';
+import { API_ENDPOINT, MATERIAL_CATALOG_SOURCE } from './config.js?v=2026.11.30.1';
 
 export const REMOTE_WRITES = ['submitRecord', 'uploadPhoto', 'supervisorCorrectRecord', 'supervisorAction',
   'requestPhotoSyncBatch', 'approveBatch', 'saveFiscalAccount', 'changeFiscalMasterPassword', 'reassignFiscalCorrection'];
@@ -11,15 +11,33 @@ const clientErrors = new Map();
 const reportable = new Set(['NETWORK_ERROR', 'TIMEOUT', 'HTTP_SERVER_ERROR', 'INVALID_SERVER_RESPONSE', 'INVALID_RECORD_STATE',
   'DATA_COMMIT_CONFLICT', 'LOCAL_PHOTO_READ_ERROR', 'LOCAL_PHOTO_MISSING', 'LOCAL_RECORD_CHANGED', 'PHOTO_PLAN_UNCONFIRMED',
   'CORRECTION_DATA_UNCONFIRMED', 'CORRECTION_DELTA_MISMATCH', 'PHOTO_CONFIRMATION_PENDING', 'PHOTO_SYNC_PENDING',
-  'PUBLICATION_UNCONFIRMED', 'PDF_ERROR', 'EXCEL_ERROR', 'LOCAL_SYNC_ERROR']);
+  'PUBLICATION_UNCONFIRMED', 'PDF_ERROR', 'EXCEL_ERROR', 'LOCAL_SYNC_ERROR', 'UPDATE_STARTED', 'UPDATE_CONFIRMED', 'UPDATE_INTERRUPTED']);
 const metadata = () => operationalClient ? { clientVersion: operationalClient.version, clientContract: operationalClient.contract, clientSchema: operationalClient.schema } : {};
 
 export function configureOperationalClient(client) { operationalClient = client; }
 export function confirmedCompatibility() { return compatibility; }
 export function monitoringAvailable() { return compatibility?.policy?.monitoring === 1; }
 
+const releaseVersion = /^\d{4}\.\d{2}\.\d{2}\.\d{1,4}$/;
+export function compareReleaseVersions(left, right) {
+  if (!releaseVersion.test(left || '') || !releaseVersion.test(right || '')) return null;
+  const referenced = right.split('.').map(Number);
+  const parts = left.split('.').map(Number);
+  for (let index = 0; index < parts.length; index++) {
+    if (parts[index] !== referenced[index]) return Math.sign(parts[index] - referenced[index]);
+  }
+  return 0;
+}
+
+export function releaseRequiresUpdate(release, version) {
+  const limit = compareReleaseVersions(release?.minimumSupportedVersion, release?.latestVersion);
+  return release?.mandatoryUpdate === true && limit !== null && limit <= 0 &&
+    compareReleaseVersions(version, release.minimumSupportedVersion) === -1;
+}
+
 export function incompatibleActions(policy, client) {
   if (policy?.schema !== 1 || !client || !Array.isArray(policy.acceptedContracts) || !Array.isArray(policy.localSchemas)) return [];
+  if (releaseRequiresUpdate(policy.release, client.version)) return REMOTE_WRITES.slice();
   return REMOTE_WRITES.filter(action => {
     const contracts = policy.operationContracts?.[action];
     return !(Array.isArray(contracts) ? contracts : policy.acceptedContracts).includes(client.contract) || !policy.localSchemas.includes(client.schema);
@@ -170,8 +188,17 @@ export async function healthCheck() {
 
 export async function apiRequest(action, payload = {}, options = {}) {
   assertEndpoint();
-  if (compatibility && Date.now() - compatibility.at < 300000 && incompatibleActions(compatibility.policy, operationalClient).includes(action)) {
-    throw new ApiError('Atualize o aplicativo antes desta operação. Os dados locais foram preservados.', 'CLIENT_UPDATE_REQUIRED');
+  const integrityRepair = action === 'verifyPublishedIntegrity' && payload.repair === true;
+  const remoteWrite = REMOTE_WRITES.includes(action) || integrityRepair;
+  if (operationalClient && remoteWrite) {
+    await operationalClient.beforeWrite?.();
+    if (compatibility && Date.now() - compatibility.at < 300000 &&
+        (incompatibleActions(compatibility.policy, operationalClient).includes(action) ||
+          integrityRepair && releaseRequiresUpdate(compatibility.policy?.release, operationalClient.version))) {
+      const release = compatibility.policy?.release;
+      operationalClient.onUpdateRequired?.(release);
+      throw new ApiError('Atualize o aplicativo antes desta operação. Os dados locais foram preservados.', 'CLIENT_UPDATE_REQUIRED', { release });
+    }
   }
   const correlationId = operationalClient ? globalThis.crypto?.randomUUID?.() : undefined;
   const body = JSON.stringify({ ...payload, ...metadata(), action, correlationId });
@@ -208,10 +235,11 @@ export async function apiRequest(action, payload = {}, options = {}) {
     }
     return data;
   }, options.timeoutMs || 35000, options.enforceDeadline !== false);
-  const request = operationalClient && REMOTE_WRITES.includes(action) && navigator.locks?.request
+  const request = operationalClient && remoteWrite && navigator.locks?.request
     ? navigator.locks.request(UPDATE_LOCK, { mode: 'shared' }, send) : send();
   if (!operationalClient || !payload.token || ['reportClientErrors', 'presenceHeartbeat', 'presenceEnd', 'supervisorMonitor', 'auditLocalDiscard'].includes(action)) return request;
   return request.catch(error => {
+    if (error.code === 'CLIENT_UPDATE_REQUIRED') operationalClient.onUpdateRequired?.(error.details?.details?.release);
     // Server errors already have a server-side record. Report transport and local
     // confirmation failures only, without the message, payload or response body.
     if (error.details?.success !== false && error.details?.ok !== false) {
@@ -288,7 +316,7 @@ export const api = Object.freeze({
   getDocumentPhoto: (token, recordId, photoIndex) => apiRequest('getDocumentPhoto', { token, recordId, photoIndex }, { timeoutMs: 60000 }),
   searchCatalog: (token, query, limit = 25, contract = '') => apiRequest('searchCatalog', { token, query, limit, contract }),
   getTeamDirectory: (token) => apiRequest('getTeamDirectory', { token }),
-  submitRecord: (token, record, clientVersion) => apiRequest('submitRecord', { token, record, clientVersion }),
+  submitRecord: (token, record, clientVersion, clientFlow) => apiRequest('submitRecord', { token, record, clientVersion, clientFlow }),
   uploadPhoto: (token, photo, options = {}) => apiRequest('uploadPhoto', {
     token,
     recordId: photo.recordId,

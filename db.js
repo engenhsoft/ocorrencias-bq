@@ -1,4 +1,4 @@
-import { catalogServiceIdentity, dedupeMaterialCatalog, materialKey, summarizeQueue, sameUser } from './core.js?v=2026.11.26.3';
+import { catalogServiceIdentity, dedupeMaterialCatalog, materialKey, summarizeQueue, sameUser } from './core.js?v=2026.11.30.1';
 
 const DB_NAME = 'ocorrencias-bq-db';
 export const DB_VERSION = 1;

@@ -193,10 +193,18 @@ test('falha de instalação remove apenas o cache incompleto da nova release', a
   h.c.fetch = async () => new Response('indisponível', { status: 500 }); let task;
   h.listeners.install({ waitUntil(value) { task = value; } }); await assert.rejects(task); assert.equal(h.stores.has('ocorrencias-bq-' + h.version), false); assert.equal(h.stores.has('outro-aplicativo'), true);
 });
-test('reconexão inicia fila antes da conclusão do health check', async () => {
+test('reconexão retoma a fila somente após verificar compatibilidade', async () => {
   const handler = appSource.match(/window\.addEventListener\('online', ([^]*?)\);\n  window\.addEventListener\('offline'/)?.[1]; assert.ok(handler);
-  const events = [], health = deferred(); const c = { updateNetworkUi() {}, session: { role: 'field' }, loadTeamDirectory() {}, testConnection() { events.push('health'); return health.promise; }, syncAll() { events.push('sync'); return Promise.resolve(); }, currentView: 'new', flushOperationalErrors() {}, sendPresence() {}, console };
-  const run = vm.runInNewContext('(' + handler + ')', c); const task = run(); await settle(); assert.ok(events.includes('sync')); health.resolve(true); await task;
+  for (const mandatory of [false, true]) {
+    const events = [], health = deferred();
+    const c = { updateNetworkUi() {}, session: { role: 'field' }, loadTeamDirectory() {},
+      compatibilityView: { check(force) { assert.equal(force, true); events.push('health'); return health.promise; } },
+      syncAll() { events.push('sync'); return Promise.resolve(); }, currentView: 'new', flushOperationalErrors() {}, sendPresence() {}, console };
+    const run = vm.runInNewContext('(' + handler + ')', c);
+    run(); await settle(); assert.deepEqual(events, ['health']);
+    health.resolve({ mandatory }); await settle();
+    assert.deepEqual(events, mandatory ? ['health'] : ['health', 'sync']);
+  }
 });
 function syncHarness(records = []) {
   const saved = new Map(records.map(r => [r.recordId, structuredClone(r)])), photos = new Map(), calls = [], c = {

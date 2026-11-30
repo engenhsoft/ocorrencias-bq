@@ -1,0 +1,193 @@
+--- a/ApprovalIntegrity20260911.gs
++++ b/ApprovalIntegrity20260911.gs
+@@ -5,7 +5,7 @@
+ 
+ const APP = Object.freeze({
+   name: 'OCORRÊNCIAS B&Q',
+-  version: '2026.11.26.3',
++  version: '2026.11.30.1',
+   contract: 'OCORRENCIAS-BQ-CORRECTION-PERSISTENCE-v12',
+   spreadsheetId: '1dpbK_vJ7KNv1fFaLCxixB7jMBdVS-Q5FFjKVoUvXWH0',
+   pendingSheet: 'OCORRENCIAS_AGUARDANDO_SUPERVISOR',
+@@ -271,10 +271,12 @@
+     if (officialFound) {
+       authorizeCorrectionWrite_(auth, officialFound.values, submitted.fiscalCorrection, true);
+       const officialRecord = recordFromRow_(officialFound.values, loadServicesMap_(), loadMaterialsMap_());
++      bqConfirmPublishedRetry_(submitted, officialRecord, officialFound.values);
+       return stateResponse_(officialRecord, false, true);
+     }
+     const found = uniqueCorrectionRow_(pending, recordId);
+     authorizeCorrectionWrite_(auth, found && found.values, submitted.fiscalCorrection, true);
++    bqAssertNotArchived_(found && found.values);
+ 
+     const existing = found ? found.values : emptyRow_();
+     bqAssertDeadline_(found && found.values, submitted.correctionRequestId);
+@@ -287,7 +289,9 @@
+     const existingAudit = safeJson_(existing[COL.AUDIT - 1], {});
+     if (found && correctionRequestedAt_(existingAudit) && !submitted.correctionRequestId) throw apiError_('CORRECTION_UPDATE_REQUIRED', 'Atualize o aplicativo e abra novamente a correção antes de reenviar.');
+     const correction = found && (previousStatus === STATUS.CORRECTION_REQUESTED || Boolean(submitted.correctionRequestId));
+-    if (found && [STATUS.REJECTED, STATUS.APPROVED, STATUS.PUBLISHED].indexOf(previousStatus) >= 0) throw apiError_('CORRECTION_CLOSED', 'Esta ocorrência já recebeu uma decisão. Atualize a lista.');
++    if (found && [STATUS.REJECTED, STATUS.APPROVED, STATUS.PUBLISHED, BQ_DEADLINE.replaced].indexOf(previousStatus) >= 0) throw apiError_('CORRECTION_CLOSED', 'Esta ocorrência já recebeu uma decisão. Atualize a lista.');
++    bqAssertOperationalIdentity_(recordId, bqWorkFromModel_(model), pending, official,
++      !found ? function (row) { bqResolvePublishedMatch_(auth, submitted, row); } : null);
+     const receipt = correction ? prepareCorrectionReceipt_(existing, model, submitted, auth.user) : null;
+     const previousReceipt = existingAudit.lastCorrectionSubmission;
+     const retry = receipt && previousReceipt && receipt.requestId === previousReceipt.requestId && receipt.requestedAt === previousReceipt.requestedAt;
+@@ -381,7 +385,11 @@
+       persisted = finishCorrection_(pending, persisted, auth.user);
+     } else appendHistory_(model, auth.user, found ? 'DADOS_ATUALIZADOS' : 'CRIADA', found ? previousStatus : '', status, '', '');
+     bqLinkReplacement_(auth, replacementOriginal, recordId);
+-    if (observe && found) observe(() => bqDataEvent_(persisted.values, auth, original, model, receipt));
++    if (observe) observe(() => found ? bqDataEvent_(persisted.values, auth, original, model, receipt) : {
++      kind: 'OPERACAO', type: 'OCORRENCIA_RECEBIDA', result: 'CONFIRMADO', role: auth.role, recordId: recordId,
++      action: 'submitRecord', frontendVersion: bqVersion_(payload.clientVersion), correlationId: bqUuid_(payload.correlationId),
++      flow: ['new_form', 'queue_retry'].includes(payload.clientFlow) ? payload.clientFlow : 'unknown'
++    });
+     return stateResponse_(recordFromValuesAt_(persisted.values), !found, auth.role !== 'fiscal');
+   } catch (error) { if (authorizedWrite) quarantineCorrectionStatus_(recordId); throw error; }
+   finally { lock.releaseLock(); }
+@@ -738,6 +746,10 @@
+     const sheet = sheet_(APP.pendingSheet); const found = uniqueCorrectionRow_(sheet, recordId);
+     if (!found) throw apiError_('RECORD_NOT_FOUND', 'Ocorrência não encontrada.');
+     authorizeCorrectionPhoto_(auth, found.values, payload);
++    bqAssertNotArchived_(found.values);
++    const official = sheet_(APP.officialSheet);
++    if (uniqueCorrectionRow_(official, recordId)) throw apiError_('PUBLICATION_IN_PROGRESS', 'A publicação já foi iniciada. Consulte o estado oficial antes de enviar novas fotos.');
++    bqAssertOperationalIdentity_(recordId, bqWorkFromRow_(found.values), sheet, official);
+     bqAssertPhotoDeadline_(found.values, payload); authorizedWrite = true;
+     const originalPhotoOnly = auth.role === 'field' && Boolean(fiscalCorrectionRoute_(safeJson_(found.values[COL.AUDIT - 1], {})));
+     const previousStatus = String(found.values[COL.STATUS - 1] || '');
+@@ -847,6 +859,7 @@
+   if (!found) throw apiError_('RECORD_NOT_FOUND', 'Ocorrência não encontrada.');
+   if (auth.role === 'fiscal') authorizeFiscalCorrection_(auth, found.values, payload.fiscalCorrection, 'read');
+   else if (auth.role !== 'supervisor') assertOwner_(auth, found.values[COL.USER - 1]);
++  bqAssertNotArchived_(found.values);
+   const record = recordFromValuesAt_(found.values);
+   const response = stateResponse_(record, false, auth.role !== 'fiscal');
+   if (auth.role === 'supervisor') {
+@@ -902,7 +915,7 @@
+   const pendingRowsById = {}; const metricById = {}; const publishedIds = {};
+   pendingRows.forEach(function (values) {
+     const recordId = String(values[COL.ID - 1] || '');
+-    if (!recordId) return;
++    if (!recordId || bqIsArchived_(values)) return;
+     const previous = pendingRowsById[recordId];
+     if (!previous || String(values[COL.UPDATED_AT - 1] || '') >= String(previous[COL.UPDATED_AT - 1] || '')) {
+       pendingRowsById[recordId] = values;
+@@ -972,14 +985,18 @@
+   const lock = LockService.getScriptLock(); lock.waitLock(30000);
+   try {
+     ensureOperationalSheets_();
+-    const pending = sheet_(APP.pendingSheet); const found = findRowById_(pending, recordId);
++    const pending = sheet_(APP.pendingSheet); const found = uniqueCorrectionRow_(pending, recordId);
+     if (!found) throw apiError_('RECORD_NOT_FOUND', 'Ocorrência não encontrada na fila do supervisor.');
++    bqAssertNotArchived_(found.values);
++    const official = sheet_(APP.officialSheet);
++    if (uniqueCorrectionRow_(official, recordId)) throw apiError_('PUBLICATION_IN_PROGRESS', 'A publicação precisa ser reconciliada antes de editar este registro.');
+     const previousStatus = operationalStatusFromValues_(found.values);
+     if ([STATUS.WAITING_SUPERVISOR, STATUS.SYNCING_PHOTOS].indexOf(previousStatus) < 0) throw apiError_('RECORD_NOT_EDITABLE', 'Esta ocorrência não está disponível para correção direta.');
+     submitted.recordId = recordId;
+     const original = recordFromValuesAt_(found.values);
+     const model = validateAndNormalizeRecord_(submitted, { serviceMode: 'edit', original: original });
+     assertTeamDirectorySelection_(model, found.values);
++    bqAssertOperationalIdentity_(recordId, bqWorkFromModel_(model), pending, official);
+     const changes = supervisorChanges_(original, model);
+     if (!changes.length) throw apiError_('NO_CHANGES', 'Nenhuma alteração foi identificada.');
+     const correctedAt = nowIso_();
+@@ -1062,6 +1079,7 @@
+   const sheet = context.pending;
+   const found = context.byId[recordId];
+   if (!found) throw apiError_('RECORD_NOT_FOUND', 'Ocorrência não encontrada.');
++  bqAssertNotArchived_(found.values);
+   if (context.publishedIds[recordId] || operationalStatusFromValues_(found.values) !== STATUS.SYNCING_PHOTOS) throw apiError_('NOT_PHOTO_PENDING', 'A ocorrência não está aguardando fotos.');
+   const recipient = String(found.values[COL.USER - 1] || '');
+   if (!recipient) throw apiError_('OWNER_MISSING', 'Usuário responsável não identificado.');
+@@ -1098,12 +1116,16 @@
+ function applySupervisorDecision_(auth, recordId, decision, reason, note, reportedPhotoIssues) {
+   if (decision === 'approve') return approvePublication_(auth, recordId, note, reportedPhotoIssues);
+   const pending = sheet_(APP.pendingSheet);
+-  const found = findRowById_(pending, recordId);
++  const found = uniqueCorrectionRow_(pending, recordId);
+   if (!found) {
+     throw apiError_('RECORD_NOT_FOUND', 'Ocorrência não encontrada na fila do supervisor.');
+   }
++  bqAssertNotArchived_(found.values);
++  const official = sheet_(APP.officialSheet);
++  if (uniqueCorrectionRow_(official, recordId)) throw apiError_('PUBLICATION_IN_PROGRESS', 'A publicação precisa ser reconciliada antes de registrar outra decisão.');
+   const previousStatus = operationalStatusFromValues_(found.values);
+   if (decision === 'request_correction' && previousStatus === STATUS.CORRECTION_REQUESTED) return stateResponse_(recordFromValuesAt_(found.values), false, true);
++  if (decision === 'request_correction') bqAssertOperationalIdentity_(recordId, bqWorkFromRow_(found.values), pending, official);
+   bqAssertDeadline_(found.values);
+   const hasTransformer = String(found.values[COL.TYPES - 1] || '').split(' | ').indexOf(TYPES[0]) >= 0;
+   if ((reportedPhotoIssues || []).some(function (index) { return index > 5; }) && !hasTransformer) throw apiError_('INVALID_PHOTO_INDEX', 'Fotos específicas de Trafo só podem ser solicitadas em ocorrência de Trafo.');
+@@ -1793,7 +1815,7 @@
+       const id = String(values[COL.ID - 1] || '');
+       const team = String(values[COL.TEAM - 1] || '');
+       const date = operationalDateFromValue_(values[COL.REGISTERED_AT - 1]);
+-      if (!id || !team || !date) return;
++      if (!id || !team || !date || bqIsArchived_(values)) return;
+       byId[id] = { recordId: id, team: team, date: date, key: teamDateKey_(team, date), total: roundMoney_(values[COL.TOTAL - 1]) };
+     });
+   });
+@@ -2139,6 +2161,7 @@
+   const source = pending[0] || official[0];
+   if (!source) throw apiError_('RECORD_NOT_FOUND', 'Ocorrência não encontrada na fila ou nas publicações.');
+   const values = source.values.slice(); const audit = safeJson_(values[COL.AUDIT - 1], {});
++  bqAssertNotArchived_(values);
+   const hasTransformer = String(values[COL.TYPES - 1] || '').split(' | ').indexOf(TYPES[0]) >= 0;
+   if ((reportedPhotoIssues || []).some(function (index) { return index > 5; }) && !hasTransformer) throw apiError_('INVALID_PHOTO_INDEX', 'Fotos específicas de Trafo só podem ser solicitadas em ocorrência de Trafo.');
+   if (pending.length && (operationalStatusFromValues_(values) !== STATUS.WAITING_SUPERVISOR || photoIssueIndexesFromValues_(values).length || (reportedPhotoIssues || []).length)) {
+@@ -2327,6 +2350,9 @@
+     lock.waitLock(30000); acquired = true; stage('lockWaitMs');
+     let state = publicationStateForId_(sheets, recordId);
+     const expected = bindPublicationExpectation_(recordId, snapshot, state);
++    if (state.pending.length) bqAssertNotArchived_(state.pending[0].values);
++    const previouslyConfirmed = !state.pending.length && state.history.length === 1 && publicationAuditConfirmed_(state);
++    if (!previouslyConfirmed) bqAssertOperationalIdentity_(recordId, bqWorkFromModel_(expected.model), sheets.pending, sheets.official);
+     const identifiersRecovered = recoverPublicationIdentifiers_(recordId, expected, state, snapshot);
+     if (identifiersRecovered) state = publicationStateForId_(sheets, recordId);
+     const initial = inspectPublication_(recordId, expected, state); stage('inspectMs');
+@@ -2418,7 +2444,7 @@
+   [APP.officialSheet, APP.pendingSheet].forEach(function (name) {
+     dataRows_(sheet_(name, spreadsheet), COL.WIDTH).forEach(function (row) {
+       const id = String(row[COL.ID - 1] || '');
+-      if (/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) byId[id] = row;
++      if (/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id) && !bqIsArchived_(row)) byId[id] = row;
+     });
+   });
+   return Object.keys(byId).map(function (id) { return byId[id]; });
+@@ -3065,7 +3091,7 @@
+   mutations: ['submitRecord', 'uploadPhoto', 'supervisorCorrectRecord', 'supervisorAction',
+     'requestPhotoSyncBatch', 'approveBatch', 'saveFiscalAccount', 'changeFiscalMasterPassword', 'reassignFiscalCorrection'],
+   errorModules: {
+-    login: 'Login', submitRecord: 'Salvamento / correção', uploadPhoto: 'Fotos', getRecordState: 'Sincronização',
++    releaseUpdate: 'Atualização', login: 'Login', submitRecord: 'Salvamento / correção', uploadPhoto: 'Fotos', getRecordState: 'Sincronização',
+     openFiscalCorrection: 'Correções', listFiscalCorrections: 'Correções', reassignFiscalCorrection: 'Correções',
+     supervisorCorrectRecord: 'Correções', supervisorAction: 'Decisão / publicação', approveBatch: 'Aprovação / publicação',
+     requestPhotoSyncBatch: 'Sincronização', verifyPublishedIntegrity: 'Publicação', getOccurrenceDocument: 'PDF / consulta',
+@@ -3078,13 +3104,14 @@
+ 
+ function bqCompatibility_() {
+   return { schema: 1, acceptedContracts: [APP.contract], localSchemas: [BQ_MONITOR.clientSchema],
+-    operationContracts: {}, monitoring: BQ_MONITOR.version };
++    operationContracts: {}, monitoring: BQ_MONITOR.version, release: bqClientReleasePolicy_() };
+ }
+ 
+ function bqCheckContract_(action, payload, policy) {
+   const integrityRepair = action === 'verifyPublishedIntegrity' && payload.repair === true;
+   if (!integrityRepair && !BQ_MONITOR.mutations.includes(action)) return;
+   const compatibility = policy || bqCompatibility_();
++  bqAssertClientRelease_(payload, compatibility.release);
+   const accepted = compatibility.operationContracts[action] || compatibility.acceptedContracts;
+   const contract = payload.clientContract == null ? BQ_MONITOR.legacyContract : payload.clientContract;
+   if (!accepted.includes(contract)) throw apiError_('CLIENT_UPDATE_REQUIRED', 'Atualize o aplicativo antes desta operação.');
+@@ -3281,7 +3308,8 @@
+   const accepted = ['NETWORK_ERROR', 'TIMEOUT', 'HTTP_SERVER_ERROR', 'INVALID_SERVER_RESPONSE', 'INVALID_RECORD_STATE',
+     'DATA_COMMIT_CONFLICT', 'LOCAL_PHOTO_READ_ERROR', 'LOCAL_PHOTO_MISSING', 'LOCAL_RECORD_CHANGED', 'PHOTO_PLAN_UNCONFIRMED',
+     'CORRECTION_DATA_UNCONFIRMED', 'CORRECTION_DELTA_MISMATCH', 'PHOTO_CONFIRMATION_PENDING', 'PHOTO_SYNC_PENDING',
+-    'PUBLICATION_UNCONFIRMED', 'PDF_ERROR', 'EXCEL_ERROR', 'LOCAL_SYNC_ERROR'];
++    'PUBLICATION_UNCONFIRMED', 'PDF_ERROR', 'EXCEL_ERROR', 'LOCAL_SYNC_ERROR',
++    'UPDATE_STARTED', 'UPDATE_CONFIRMED', 'UPDATE_INTERRUPTED'];
+   const byId = Object.create(null);
+   (Array.isArray(payload.events) ? payload.events.slice(0, 6) : []).forEach(function (event) {
+     if (!event || !accepted.includes(event.code)) return;

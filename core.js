@@ -1,5 +1,5 @@
-export const APP_VERSION = '2026.11.26.3';
-export const APP_BUILD = '2026-11-26-hotfix-publicacao';
+export const APP_VERSION = '2026.11.30.1';
+export const APP_BUILD = '2026-11-30-integridade-conferencia';
 
 export const TEAM_GOAL = 6000;
 
@@ -101,6 +101,7 @@ export const RECORD_STATUS = Object.freeze({
   WAITING_SUPERVISOR: 'AGUARDANDO_SUPERVISOR',
   CORRECTION_REQUESTED: 'CORRECAO_SOLICITADA',
   REPLACED: 'SUBSTITUIDA_POR_NOVO_LANCAMENTO',
+  ARCHIVED_DUPLICATE: 'DUPLICADA_ARQUIVADA',
   REJECTED: 'REPROVADA',
   APPROVED: 'APROVADA',
   PUBLISHED: 'PUBLICADA',
@@ -115,6 +116,7 @@ const STATUS_META = Object.freeze({
   AGUARDANDO_SUPERVISOR: ['Aguardando conferência do supervisor', 'warning'],
   CORRECAO_SOLICITADA: ['Correção solicitada', 'warning'],
   SUBSTITUIDA_POR_NOVO_LANCAMENTO: ['Substituída por novo lançamento', 'neutral'],
+  DUPLICADA_ARQUIVADA: ['Duplicidade arquivada', 'neutral'],
   REPROVADA: ['Reprovada', 'danger'],
   APROVADA: ['Aprovada', 'success'],
   PUBLICADA: ['Publicada', 'success'],

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { APP_VERSION, RECORD_STATUS } from '../core.js';
+import { APP_BUILD, APP_VERSION, RECORD_STATUS } from '../core.js';
 import { API_CONTRACT, classifyCompatibility } from '../release-compatibility.js';
 import { canQueueRetry, prioritizeQueue, synchronizationQueueState } from '../sync-queue.js';
 import { buildFinancialComparison, financialPeriodOptions } from '../supervisor-financial.js';
@@ -35,7 +35,7 @@ test('incompatibilidade é específica à operação declarada', () => {
 
 test('metadados publicados correspondem ao contrato e à versão local', async () => {
   const manifest = JSON.parse(await readFile(new URL('../release-info.json', import.meta.url), 'utf8'));
-  assert.deepEqual(manifest, { version: APP_VERSION, contract: API_CONTRACT });
+  assert.deepEqual(manifest, { version: APP_VERSION, contract: API_CONTRACT, buildId: APP_BUILD, localSchema: client.schema });
 });
 
 const records = [

@@ -9,10 +9,10 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Ocorrências" />
     <title>Ocorrências B&Q</title>
-    <link rel="manifest" href="./manifest.webmanifest?v=2026.11.26.3" />
+    <link rel="manifest" href="./manifest.webmanifest?v=2026.11.30.1" />
     <link rel="icon" href="./assets/icon-192.png" sizes="192x192" />
     <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
-    <link rel="stylesheet" href="./styles.css?v=2026.11.26.3" />
+    <link rel="stylesheet" href="./styles.css?v=2026.11.30.1" />
   </head>
   <body>
     <noscript>Este aplicativo precisa do JavaScript ativado.</noscript>
@@ -305,10 +305,20 @@
       <div class="modal__body"><strong id="compatibilityState" role="status"></strong><ul id="compatibilityDetails"></ul><p id="compatibilityBlocked"></p></div>
       <footer class="modal__footer"><button id="compatibilityCheck" class="button button--ghost" type="button">Verificar novamente</button><button id="compatibilityUpdate" class="button button--primary" type="button" hidden>Nova versão disponível</button></footer>
     </div></dialog>
-    <dialog id="updateDialog" class="modal modal--compact"><form method="dialog" class="modal__surface"><header class="modal__header"><div><p class="eyebrow">Atualização do aplicativo</p><h2>NOVA VERSÃO DISPONÍVEL</h2></div></header><div class="modal__body"><p id="updateStatus" role="status">A atualização preserva rascunhos e fotos. A instalação aguarda a conclusão dos envios em andamento.</p></div><footer class="modal__footer"><button id="updateLaterButton" class="button button--ghost" value="cancel">Depois</button><button id="updateNowButton" class="button button--primary" type="button">Atualizar com segurança</button></footer></form></dialog>
+    <dialog id="updateDialog" class="modal modal--compact" aria-labelledby="updateTitle"><form method="dialog" class="modal__surface">
+      <header class="modal__header"><div><p class="eyebrow">Atualização do aplicativo</p><h2 id="updateTitle">NOVA VERSÃO DISPONÍVEL</h2></div></header>
+      <div class="modal__body">
+        <p id="updateMessage">Uma nova versão do aplicativo está disponível.</p>
+        <dl class="monitor-facts"><div><dt>Versão instalada</dt><dd id="updateInstalledVersion">—</dd></div><div><dt>Nova versão</dt><dd id="updateTargetVersion">—</dd></div></dl>
+        <p>Seus rascunhos, fotos e envios pendentes continuarão disponíveis neste aparelho.</p>
+        <p id="updateStatus" role="status">Aguardando um momento seguro para atualizar.</p>
+        <progress id="updateProgress" aria-label="Progresso da atualização" hidden></progress>
+      </div>
+      <footer class="modal__footer"><button id="updateLaterButton" class="button button--ghost" value="cancel">Depois</button><button id="updateNowButton" class="button button--primary" type="button">ATUALIZAR AGORA</button></footer>
+    </form></dialog>
     <dialog id="releaseNoticeDialog" class="modal modal--compact"><form method="dialog" class="modal__surface"><header class="modal__header"><div><p class="eyebrow">Novidades desta versão</p><h2>OCORRÊNCIAS B&amp;Q ATUALIZADO</h2></div></header><div class="modal__body"><p>Quando os dados estiverem confirmados, use Sincronizar fotos no aparelho em que elas foram anexadas. Se houver divergência, use Revisar divergência para conferir os campos. As fotos pendentes continuam guardadas neste aparelho.</p></div><footer class="modal__footer"><button id="releaseNoticeAcknowledge" class="button button--primary" value="acknowledged">Entendi</button></footer></form></dialog>
     <dialog id="confirmDialog" class="modal modal--compact"><form method="dialog" class="modal__surface"><div class="modal__body confirm-body"><span id="confirmIcon" class="confirm-icon">?</span><h2 id="confirmTitle">Confirmar ação</h2><p id="confirmMessage"></p></div><footer class="modal__footer"><button class="button button--ghost" value="cancel">Cancelar</button><button id="confirmActionButton" class="button button--primary" value="confirm">Confirmar</button></footer></form></dialog>
     <dialog id="photoDialog" class="photo-modal"><form method="dialog"><button class="photo-modal__close" value="cancel" aria-label="Fechar foto">×</button><button id="photoPreviousButton" class="photo-modal__nav photo-modal__nav--previous" type="button" aria-label="Foto anterior">‹</button><img id="photoDialogImage" alt="Evidência ampliada" /><button id="photoNextButton" class="photo-modal__nav photo-modal__nav--next" type="button" aria-label="Próxima foto">›</button><p id="photoDialogLabel"></p></form></dialog>
-    <script type="module" src="./app.js?v=2026.11.26.3"></script>
+    <script type="module" src="./app.js?v=2026.11.30.1"></script>
   </body>
 </html>
