@@ -317,13 +317,14 @@ test('alteração da origem entre preparo e lock não perde alterações do Supe
 });
 test('lote lógico com normal/parcial/concluída/conflito: 3 sucessos e 1 falha independente', () => {
   const h = harness(); const { APP } = h.meta;
-  for (const n of [1, 2, 3, 4]) h.seed(fixture({ recordId: idFor(n) }));
+  const batchRecord = n => fixture({ recordId: idFor(n), occurrenceNumber: 'OC-' + n });
+  for (const n of [1, 2, 3, 4]) h.seed(batchRecord(n));
   const partial = h.plan(idFor(2)); h.add(APP.servicesSheet, partial.expected.services.slice(0, 1)); h.approve(idFor(3));
   const conflict = h.plan(idFor(4)); const bad = Array.from(conflict.expected.services[0]); bad[4] = 100; h.add(APP.servicesSheet, [bad]);
   const first = h.batch([idFor(1), idFor(2), idFor(3), idFor(4)]); assert.equal(first.batchLimit, 3); assert.equal(first.remainingCount, 1);
   const second = h.batch([idFor(4)]); assert.equal(first.approvedCount + second.approvedCount, 3); assert.equal(first.skippedCount + second.skippedCount, 1);
   assert.equal(second.results[0].code, 'PUBLISHED_RECONCILIATION_CONFLICT'); assert.equal(h.rows(APP.pendingSheet).length, 1);
-  for (const n of [1, 2, 3]) assertComplete(h, fixture({ recordId: idFor(n) }));
+  for (const n of [1, 2, 3]) assertComplete(h, batchRecord(n));
 });
 test('zero materiais: publicação e retry válidos, sem criar item artificial', () => {
   const h = harness(); const record = h.seed(fixture({ materials: [] })); h.approve(); assertComplete(h, record); assert.equal(h.approve().alreadyPublished, true);
@@ -340,8 +341,10 @@ test('mesmo código com quantidades distintas não se confunde no multiconjunto'
   const h = harness(); const record = h.seed(fixture({ services: [service('IGUAL'), service('IGUAL', { lineId: 'segunda', quantity: 3, totalValue: 30 })] })); const plan = h.plan(); h.add(h.meta.APP.servicesSheet, plan.expected.services.slice(1)); h.approve(); assertComplete(h, record);
 });
 test('número repetido pertence a dois UUIDs independentes', () => {
-  const h = harness(); h.seed(fixture()); h.seed(fixture({ recordId: idFor(2), services: [service('OUTRO')] })); h.approve(); h.approve(idFor(2));
-  assertComplete(h); assertComplete(h, fixture({ recordId: idFor(2), services: [service('OUTRO')] }));
+  const h = harness();
+  const distinct = fixture({ recordId: idFor(2), occurrenceTypes: ['LINHA VIVA'], services: [service('OUTRO')] });
+  h.seed(fixture()); h.seed(distinct); h.approve(); h.approve(idFor(2));
+  assertComplete(h); assertComplete(h, distinct);
 });
 for (const [name, alter] of [
   ['quantidade de serviço', plan => { plan.services[0][4] = 100; }], ['preço unitário', plan => { plan.services[0][5] = 150; }], ['preço total', plan => { plan.services[0][6] = 150; }], ['descrição de serviço', plan => { plan.services[0][2] += ' diferente'; }], ['grupo', plan => { plan.services[0][7] = 'Outro'; }], ['catalog_key', plan => { plan.services[0][8] = 'Outra:8'; }], ['código do material com zero removido', plan => { plan.materials[0][4] = '123'; }], ['quantidade do material', plan => { plan.materials[0][2] = 100; }], ['descrição do material', plan => { plan.materials[0][5] = 'Outro'; }], ['unidade do material', plan => { plan.materials[0][6] = 'KG'; }], ['Nº vinculado ao material', plan => { plan.materials[0][7] = 'Outra ocorrência'; }], ['linha de serviço excedente', plan => { plan.services.push(plan.services[0].slice()); }], ['material excedente', plan => { plan.materials.push(plan.materials[0].slice()); }], ['ocorrência divergente', plan => { plan.main[17] = 'Observação diferente'; }], ['histórico divergente', plan => { plan.history[9] = 'Equipe diferente'; }]

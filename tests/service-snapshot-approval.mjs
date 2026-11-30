@@ -159,7 +159,8 @@ test('retry publica uma única UUID e um único evento final', () => {
   assert.equal(h.catalog.reads, 0);
 });
 test('Nº repetido não confunde duas UUIDs na publicação', () => {
-  const h = harness(); h.seed(recordFixture()); h.seed(recordFixture([historical('C')], { recordId: SECOND_UUID }));
+  const h = harness(); h.seed(recordFixture());
+  h.seed(recordFixture([historical('C')], { recordId: SECOND_UUID, occurrenceTypes: ['LINHA VIVA'] }));
   h.approve(UUID); h.approve(SECOND_UUID);
   const rows = h.sheet(h.c.meta.APP.servicesSheet).rows.slice(1);
   assert.deepEqual(rows.map(row => row[0]).sort(), [UUID, SECOND_UUID].sort());

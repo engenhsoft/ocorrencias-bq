@@ -1,6 +1,6 @@
-import { fiscalDraftKey, fiscalDraftStorage } from './fiscal-drafts.js?v=2026.11.26.3';
-import { cardMetadataMarkup, cardThumbnailsMarkup } from './occurrence-card.js?v=2026.11.26.3';
-import { createOperationalFeatures } from './operational-features.js?v=2026.11.26.3';
+import { fiscalDraftKey, fiscalDraftStorage } from './fiscal-drafts.js?v=2026.11.30.1';
+import { cardMetadataMarkup, cardThumbnailsMarkup } from './occurrence-card.js?v=2026.11.30.1';
+import { createOperationalFeatures } from './operational-features.js?v=2026.11.30.1';
 import {
   correctionTiming, correctionDeadlineMarkup, correctionOverviewMarkup, observeServerClock, CORRECTION_EXPIRED_MESSAGE, dataCommitMatches, dataCommitDifferences, dataCommitPendingPhotos, confirmedEvidenceReady, synchronizationFeedback, synchronizationDiagnostic, synchronizationFailureMessage, APP_BUILD, APP_VERSION, OCCURRENCE_TYPES, TEAM_GOAL, RECORD_STATUS, countConfirmedPhotos, countReadyPhotoStates, serviceSnapshotErrors, historicalServiceIndex, occurrenceSnapshotTotal,
   catalogServiceIdentity, contractForBase, dailyGoalProjection, dedupeMaterialCatalog, driveFileId, escapeHtml, formatCurrency, formatDateTime, formatNumber,
@@ -10,15 +10,15 @@ import {
   mineNeedsAttention, nextVisibleRecordId, supervisorDateWindow, validDateRange, occurrenceDate, dateInRange,
   sameUser, normalizeTeamDirectory, teamsForBase, teamDirectoryEntry,
   statusLabel, statusTone, tokenExpiry, sessionIdentityMatches, validateOccurrence, CHAVES_FIELDS, OCCURRENCE_FORM_VERSION, chavesRequired
-} from './core.js?v=2026.11.26.3';
+} from './core.js?v=2026.11.30.1';
 import {
   DB_VERSION, purgeRemovedRecords, cacheCatalogResults, cacheMaterialCatalog, clearMetaIfValue, deletePhoto, deleteRecord, getAllRecords, getCachedMaterialCatalog, getMeta, getPhoto,
   getPhotosForRecord, getQueueSummary, getRecord, openDatabase, putPhotoAndRecord, putRecord,
   searchCachedCatalog, setMeta
-} from './db.js?v=2026.11.26.3';
-import { ApiError, api, ambiguousMutationError, blobToDataUrl, endpointConfigured, healthCheck, loadMaterialCatalog, loadOccurrenceDataset, configureOperationalClient, flushOperationalErrors, monitoringAvailable, reportOperationalError, resetOperationalErrors, UPDATE_LOCK } from './api.js?v=2026.11.26.3';
-import { API_CONTRACT, createCompatibilityView } from './release-compatibility.js?v=2026.11.26.3';
-import { canQueueRetry, catalogQueueIssue, prioritizeQueue, syncQueueMarkup } from './sync-queue.js?v=2026.11.26.3';
+} from './db.js?v=2026.11.30.1';
+import { ApiError, api, ambiguousMutationError, blobToDataUrl, compareReleaseVersions, endpointConfigured, healthCheck, loadMaterialCatalog, loadOccurrenceDataset, configureOperationalClient, flushOperationalErrors, monitoringAvailable, releaseRequiresUpdate, reportOperationalError, resetOperationalErrors, UPDATE_LOCK } from './api.js?v=2026.11.30.1';
+import { API_CONTRACT, createCompatibilityView, currentWorkerVersion } from './release-compatibility.js?v=2026.11.30.1';
+import { canQueueRetry, catalogQueueIssue, prioritizeQueue, syncQueueMarkup } from './sync-queue.js?v=2026.11.30.1';
 
 const SESSION_KEY = 'ocorrencias-bq-session-v1';
 const LAST_USER_KEY = 'ocorrencias-bq-last-user-v1';
@@ -27,6 +27,7 @@ const ACTIVE_DRAFT_META = 'activeDraftId';
 const LAST_SYNC_META = 'lastSyncAt';
 const TEAM_DIRECTORY_META = 'teamDirectory';
 const RELEASE_NOTICE_KEY = `ocorrencias-bq-update-notice-seen-${APP_VERSION}`;
+const UPDATE_HANDOFF_KEY = 'ocorrencias-bq-update-handoff-v1';
 const TYPE_TRAFO = 'SUBSTITUIÇÃO DE TRAFO';
 const TYPE_POST = 'SUBSTITUIÇÃO DE POSTE';
 const TYPE_CONDUCTOR = 'SUBSTITUIÇÃO DE CONDUTOR';
@@ -192,8 +193,13 @@ const supervisorPhotoFailures = new Map();
 let confirmDialogPromise = null;
 let supervisorMutationRunning = false;
 let waitingServiceWorker = null;
-let updateReloadRequested = false;
 let updateApplying = false;
+let releaseRegistration = null;
+let offeredRelease = null;
+let automaticUpdateTarget = '';
+let lastWorkerCheck = 0;
+let confirmingUpdate = false;
+let updateHandoff = readUpdateHandoff();
 let compatibilityView = null;
 let monitorController = null;
 let monitorImport = null;
@@ -364,9 +370,18 @@ async function initialize() {
   renderServices();
   updateNetworkUi();
   elements.loginUser.value = localStorage.getItem(LAST_USER_KEY) || '';
-  configureOperationalClient({ version: APP_VERSION, contract: API_CONTRACT, schema: DB_VERSION, getToken: () => session?.token, onPolicy: async data => { observeServerClock(data.serverNow || data.timestamp); if (data.removedRecordIds?.length) await purgeRemovedRecords(data.removedRecordIds); if (data.error === 'RECORD_REMOVED' && data.details?.recordId) await purgeRemovedRecords([data.details.recordId]); } });
-  compatibilityView = createCompatibilityView({ schema: DB_VERSION, onUpdate: showUpdateDialog, onChecked: sendPresence });
-  setTimeout(() => void compatibilityView.check(), 700);
+  configureOperationalClient({ version: APP_VERSION, contract: API_CONTRACT, schema: DB_VERSION, getToken: () => session?.token,
+    beforeWrite: () => compatibilityView.check(), onUpdateRequired: release => {
+      if (releaseRequiresUpdate(release, APP_VERSION)) showUpdateDialog({ mandatory: true, release });
+      void compatibilityView.check(true);
+    }, onPolicy: async data => {
+      observeServerClock(data.serverNow || data.timestamp);
+      if (data.removedRecordIds?.length) await purgeRemovedRecords(data.removedRecordIds);
+      if (data.error === 'RECORD_REMOVED' && data.details?.recordId) await purgeRemovedRecords([data.details.recordId]);
+    } });
+  compatibilityView = createCompatibilityView({ schema: DB_VERSION, onUpdate: showUpdateDialog, onChecked: onCompatibilityChecked });
+  void compatibilityView.check();
+  setInterval(() => { if (document.visibilityState === 'visible' && navigator.onLine) void compatibilityView.check(); }, 300000);
   setInterval(sendPresence, 120000);
   setupServiceWorker();
   // O armazenamento continua protegido por timeout, mas não faz parte da autenticação.
@@ -631,15 +646,17 @@ function bindEvents() {
     updateNetworkUi();
     if (session?.role === 'fiscal') { if (typeof featuresController === 'function') void featuresController()?.refreshFiscal(); }
     else if (session) void loadTeamDirectory();
-    if (session?.role === 'field') void syncAll(false);
-    void testConnection(false);
+    void compatibilityView.check(true).then(state => { if (!state?.mandatory && session?.role === 'field') void syncAll(false); });
     void flushOperationalErrors(); sendPresence();
     if (currentView === 'sync') void updateQueueUi();
   });
   window.addEventListener('offline', () => { updateNetworkUi(); if (currentView === 'sync') void updateQueueUi(); });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && navigator.onLine) { void compatibilityView?.check(); sendPresence(); }
-    if (document.visibilityState === 'visible' && navigator.onLine && session?.role === 'field') { syncAll(false); loadDailyProduction(elements.team.value, false); }
+    if (document.visibilityState === 'visible' && navigator.onLine && session?.role === 'field') {
+      void compatibilityView.check().then(state => { if (!state?.mandatory) void syncAll(false); });
+      loadDailyProduction(elements.team.value, false);
+    }
     if (document.visibilityState === 'visible' && navigator.onLine && session?.role === 'supervisor' && supervisorDataLoaded && !supervisorMutationRunning) refreshSupervisor(false);
     if (document.visibilityState === 'visible' && navigator.onLine && session?.role === 'fiscal' && typeof featuresController === 'function') void featuresController()?.refreshFiscal();
   });
@@ -668,8 +685,18 @@ function showReleaseNoticeOnce() {
   } catch (error) { console.warn('[Atualização] Não foi possível mostrar o aviso.', error); }
 }
 
-function showUpdateDialog() {
-  if (waitingServiceWorker && !elements.updateDialog.open) elements.updateDialog.showModal();
+function showUpdateDialog(state = offeredRelease) {
+  if (!state?.mandatory && !waitingServiceWorker && compareReleaseVersions(state?.worker, APP_VERSION) !== 1) return;
+  if (state) offeredRelease = state;
+  $('#updateTitle').textContent = state?.mandatory ? 'ATUALIZAÇÃO NECESSÁRIA' : 'NOVA VERSÃO DISPONÍVEL';
+  $('#updateMessage').textContent = state?.mandatory
+    ? 'Uma nova versão do aplicativo está disponível, com melhorias de segurança, estabilidade e sincronização. Atualize para continuar utilizando as funções online.'
+    : 'Uma nova versão do aplicativo está disponível.';
+  $('#updateInstalledVersion').textContent = APP_VERSION;
+  $('#updateTargetVersion').textContent = state?.release?.latestVersion || state?.waitingVersion || state?.published?.version || state?.worker || 'Verificando…';
+  elements.updateLaterButton.textContent = state?.mandatory ? 'Continuar com dados locais' : 'Depois';
+  if (elements.releaseNoticeDialog.open) elements.releaseNoticeDialog.close();
+  if (!elements.updateDialog.open) elements.updateDialog.showModal();
 }
 
 function updateIsBusy() {
@@ -677,30 +704,142 @@ function updateIsBusy() {
     || syncRunning || occurrenceSubmissionRunning || supervisorMutationRunning || activeDraftSavePromise);
 }
 
+function readUpdateHandoff() {
+  try { return JSON.parse(sessionStorage.getItem(UPDATE_HANDOFF_KEY) || 'null'); }
+  catch { return null; }
+}
+
+function requestWorkerCheck() {
+  if (!releaseRegistration || !navigator.onLine || Date.now() - lastWorkerCheck < 30000) return;
+  lastWorkerCheck = Date.now();
+  void releaseRegistration.update().catch(() => {});
+}
+
+function onCompatibilityChecked(state) {
+  sendPresence();
+  const previouslyRequired = offeredRelease?.mandatory ? offeredRelease.release?.latestVersion : '';
+  offeredRelease = state;
+  if (state.state !== 'ATUALIZADO') requestWorkerCheck();
+  if (state.mandatory && navigator.onLine) {
+    const target = state.release.latestVersion;
+    if (target !== previouslyRequired || elements.updateDialog.open) showUpdateDialog(state);
+    const released = state.published?.version === target && state.published?.contract === API_CONTRACT &&
+      state.published?.localSchema === DB_VERSION && state.published?.buildId === state.release.buildId;
+    if (released && automaticUpdateTarget !== target && !updateIsBusy() && [state.worker, state.waitingVersion].includes(target)) {
+      automaticUpdateTarget = target;
+      void installUpdate();
+    }
+  }
+  if (updateHandoff?.target === APP_VERSION) void confirmAppliedUpdate(state);
+}
+
+function updatePhotoProof(photos) {
+  return photos.map(photo => ({ slot: photo.photoIndex, key: photo.uploadKey, size: photo.blob?.size }))
+    .sort((a, b) => a.slot - b.slot);
+}
+
+async function prepareUpdateHandoff(target) {
+  const database = await openDatabase();
+  if (database.version !== DB_VERSION) throw new ApiError('Não foi possível confirmar o armazenamento local. Tente novamente.', 'LOCAL_STORAGE_UNAVAILABLE');
+  const draft = activeRecord && currentView === 'new' && activeRecord.status === RECORD_STATUS.DRAFT ? activeRecord : null;
+  if (!draft) return { target, from: APP_VERSION };
+  syncFormToRecord();
+  const storage = editingStorage(draft);
+  await saveActiveDraft();
+  const saved = draft.fiscalDraftKey ? await storage.getRecord() : await getRecord(draft.recordId);
+  const photos = updatePhotoProof(await storage.getPhotosForRecord(draft.recordId));
+  if (!saved || saved.updatedAt !== draft.updatedAt || !saved.photoStates.filter(photo => photo.localReady).every(photo =>
+    photos.some(stored => stored.slot === photo.photoIndex && stored.key === photo.uploadKey && stored.size > 0))) {
+    throw new ApiError('O rascunho ou as fotos ainda não foram confirmados neste aparelho. Continue na versão atual e tente novamente.', 'LOCAL_STORAGE_UNAVAILABLE');
+  }
+  return { target, from: APP_VERSION, recordId: saved.recordId, updatedAt: saved.updatedAt, fiscalKey: saved.fiscalDraftKey, photos };
+}
+
+async function confirmAppliedUpdate(state) {
+  if (confirmingUpdate || state.worker !== APP_VERSION || state.assetMismatch || !state.backend || state.blocked.length) return;
+  confirmingUpdate = true;
+  try {
+    const handoff = updateHandoff;
+    const database = await openDatabase();
+    if (database.version !== DB_VERSION) throw new ApiError('O armazenamento local ainda precisa ser confirmado.', 'LOCAL_STORAGE_UNAVAILABLE');
+    if (handoff.recordId) {
+      const storage = editingStorage({ fiscalDraftKey: handoff.fiscalKey });
+      const saved = handoff.fiscalKey ? await storage.getRecord() : await getRecord(handoff.recordId);
+      const photos = updatePhotoProof(await storage.getPhotosForRecord(handoff.recordId));
+      if (!saved || saved.recordId !== handoff.recordId || !handoff.photos.every(photo =>
+        photos.some(stored => stored.slot === photo.slot && stored.key === photo.key && stored.size === photo.size))) {
+        throw new ApiError('A nova versão foi carregada. A conferência dos dados locais ainda precisa ser concluída.', 'LOCAL_STORAGE_UNAVAILABLE');
+      }
+      if (session?.role === 'field' && saved.status === RECORD_STATUS.DRAFT && sameUser(saved.user, session.user) && !activeRecord) {
+        await loadRecordIntoForm(saved);
+        elements.resumeBanner.hidden = true;
+        navigate('new');
+      }
+    }
+    sessionStorage.removeItem(UPDATE_HANDOFF_KEY);
+    updateHandoff = null;
+    reportOperationalError('releaseUpdate', 'UPDATE_CONFIRMED', '');
+    toast('Aplicativo atualizado com sucesso. Seus dados foram preservados.', 'success', 6000);
+    if (session?.role === 'field' && navigator.onLine) void syncAll(false);
+  } catch (error) {
+    reportOperationalError('releaseUpdate', 'UPDATE_INTERRUPTED', '');
+    toast(friendlyError(error), 'error', 6500);
+  } finally { confirmingUpdate = false; }
+}
+
 async function installUpdate() {
-  if (!waitingServiceWorker || updateApplying) return;
+  if (updateApplying) return;
   const status = $('#updateStatus');
+  const progress = $('#updateProgress');
   const postpone = () => { status.textContent = 'Há uma operação em andamento. Conclua o envio ou a gravação e tente novamente.'; };
+  if (!navigator.onLine) { status.textContent = 'Reconecte à internet para confirmar a atualização. Os dados locais continuam disponíveis.'; return; }
   if (updateIsBusy()) { postpone(); return; }
   updateApplying = true;
   setBusy(elements.updateNowButton, true, 'Atualizando…');
+  progress.hidden = false;
   const apply = async lock => {
     if (!lock || updateIsBusy()) { postpone(); return; }
-    if (activeRecord && currentView === 'new' && activeRecord.status === RECORD_STATUS.DRAFT) { syncFormToRecord(); await saveActiveDraft(); }
+    const worker = releaseRegistration?.waiting || waitingServiceWorker;
+    const controller = navigator.serviceWorker?.controller;
+    const activeVersion = await currentWorkerVersion(controller);
+    const target = await currentWorkerVersion(worker) || activeVersion;
+    if (compareReleaseVersions(target, APP_VERSION) !== 1 || offeredRelease?.mandatory && target !== offeredRelease.release.latestVersion) {
+      requestWorkerCheck(); status.textContent = 'Aguardando o download e a verificação dos arquivos da nova versão.'; return;
+    }
+    status.textContent = 'Confirmando o armazenamento local…';
+    const handoff = await prepareUpdateHandoff(target);
     if (updateIsBusy()) { postpone(); return; }
-    await new Promise((resolve, reject) => {
-      const change = () => { clearTimeout(timeout); resolve(); };
-      const timeout = setTimeout(() => { navigator.serviceWorker.removeEventListener('controllerchange', change); reject(Error('Ativação ainda não confirmada. Tente novamente.')); }, 15000);
-      navigator.serviceWorker.addEventListener('controllerchange', change, { once: true });
-      updateReloadRequested = true;
-      waitingServiceWorker.postMessage({ type: 'SKIP_WAITING' });
-    });
+    const key = 'ocorrencias-bq-reload:' + APP_VERSION + ':' + target;
+    if (sessionStorage.getItem(key)) throw new ApiError('Esta aba ainda não confirmou a nova versão. Feche e abra a aba para verificar novamente.', 'UPDATE_UNCONFIRMED');
+    sessionStorage.setItem(UPDATE_HANDOFF_KEY, JSON.stringify(handoff));
+    reportOperationalError('releaseUpdate', 'UPDATE_STARTED', '');
+    void flushOperationalErrors();
+    if (activeVersion !== target) {
+      status.textContent = 'Ativando os arquivos verificados…';
+      await new Promise((resolve, reject) => {
+        const change = () => { clearTimeout(timeout); resolve(); };
+        const timeout = setTimeout(() => {
+          navigator.serviceWorker.removeEventListener('controllerchange', change);
+          reject(new ApiError('A ativação ainda não foi confirmada. Tente novamente.', 'UPDATE_UNCONFIRMED'));
+        }, 15000);
+        navigator.serviceWorker.addEventListener('controllerchange', change, { once: true });
+        worker.postMessage({ type: 'SKIP_WAITING', version: target });
+      });
+    }
+    if (await currentWorkerVersion(navigator.serviceWorker.controller) !== target) {
+      throw new ApiError('A versão ativa ainda não foi confirmada. Tente novamente.', 'UPDATE_UNCONFIRMED');
+    }
+    status.textContent = 'Abrindo a nova versão…';
+    sessionStorage.setItem(key, '1');
+    location.reload();
   };
   try {
     if (navigator.locks?.request) await navigator.locks.request(UPDATE_LOCK, { ifAvailable: true }, apply);
     else await apply(true);
-  } catch (error) { updateReloadRequested = false; status.textContent = friendlyError(error); }
-  finally { updateApplying = false; setBusy(elements.updateNowButton, false); }
+  } catch (error) {
+    reportOperationalError('releaseUpdate', 'UPDATE_INTERRUPTED', '');
+    status.textContent = friendlyError(error);
+  } finally { updateApplying = false; progress.hidden = true; setBusy(elements.updateNowButton, false); }
 }
 
 function sendPresence() {
@@ -716,7 +855,8 @@ async function setupServiceWorker() {
     const requestedUrl = new URL(`./service-worker.js?v=${encodeURIComponent(APP_VERSION)}`, location.href);
     const controllerUrl = navigator.serviceWorker.controller?.scriptURL ? new URL(navigator.serviceWorker.controller.scriptURL) : null;
     const workerUrl = controllerUrl?.origin === requestedUrl.origin && controllerUrl.pathname === requestedUrl.pathname ? controllerUrl.href : requestedUrl.href;
-    const registration = await navigator.serviceWorker.register(workerUrl, { scope: './' });
+    const registration = await navigator.serviceWorker.register(workerUrl, { scope: './', updateViaCache: 'none' });
+    releaseRegistration = registration;
     const offerUpdate = (worker) => {
       if (!worker || !navigator.serviceWorker.controller) return;
       waitingServiceWorker = worker;
@@ -730,13 +870,11 @@ async function setupServiceWorker() {
       });
     });
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!updateReloadRequested) { void compatibilityView?.check(true); showReleaseNoticeOnce(); return; }
-      const key = `ocorrencias-bq-reloaded-${APP_VERSION}`;
-      if (sessionStorage.getItem(key)) return;
-      sessionStorage.setItem(key, '1');
-      location.reload();
+      waitingServiceWorker = registration.waiting;
+      void compatibilityView?.check(true);
+      showReleaseNoticeOnce();
     });
-    registration.update().catch(() => {});
+    requestWorkerCheck();
   } catch (error) {
     console.warn('[PWA] Não foi possível verificar atualização.', error);
   }
@@ -772,6 +910,7 @@ async function handleLogin(event) {
 }
 
 async function enterApplication() {
+  const releaseCheck = typeof compatibilityView !== 'undefined' ? compatibilityView?.check() : null;
   if (typeof featuresController === 'function') featuresController()?.enter();
   if (typeof sendPresence === 'function') sendPresence();
   elements.loginView.hidden = true; elements.appShell.hidden = false;
@@ -793,7 +932,12 @@ async function enterApplication() {
     }, 90000);
   } else {
     navigate('new'); detectDraft().catch((error) => console.error('[Rascunho] Falha ao recuperar dados locais.', error));
-    updateGoal(); refreshMine(false); if (navigator.onLine) { syncAll(false); loadDailyProduction(elements.team.value, false); }
+    updateGoal(); refreshMine(false);
+    if (navigator.onLine) {
+      if (releaseCheck) void releaseCheck.then(state => { if (!state?.mandatory) void syncAll(false); });
+      else void syncAll(false);
+      loadDailyProduction(elements.team.value, false);
+    }
   }
   updateQueueUi().catch((error) => console.error('[Fila] Falha ao atualizar o resumo local.', error));
   setTimeout(showReleaseNoticeOnce, 0);
@@ -858,12 +1002,12 @@ function navigate(view) {
   return pendingNavigation;
 }
 
-function blankRecord() {
+function blankRecord(existingId = '') {
   const now = new Date().toISOString();
   let replacementOf = '';
-  try { const intent = localStorage.getItem('occbq-replacement-intent'); if (/^[a-f0-9-]{36}$/.test(intent || '')) replacementOf = intent; localStorage.removeItem('occbq-replacement-intent'); } catch { /* Regular launch remains available. */ }
+  if (!existingId) try { const intent = localStorage.getItem('occbq-replacement-intent'); if (/^[a-f0-9-]{36}$/.test(intent || '')) replacementOf = intent; localStorage.removeItem('occbq-replacement-intent'); } catch { /* Regular launch remains available. */ }
   return {
-    recordId: generateUuid(), ...(replacementOf ? { replacementOf } : {}), status: RECORD_STATUS.DRAFT, serverStatus: '', serverConfirmed: false, step: 1,
+    recordId: existingId || generateUuid(), ...(replacementOf ? { replacementOf } : {}), status: RECORD_STATUS.DRAFT, serverStatus: '', serverConfirmed: false, step: 1,
     operationalDate: operationalDate(), formVersion: OCCURRENCE_FORM_VERSION,
     pgKeyRemoved: '', btoKeyRemoved: '', pgKeyInstalled: '', btoKeyInstalled: '',
     base: '', contract: '', team: '', crewLeader: '', occurrenceNumber: '', occurrenceTypes: [], otherOccurrenceType: '',
@@ -1782,6 +1926,7 @@ async function performSyncSingleRecord(recordId, notify = true, fiscalKey = '') 
         recordId: next.recordId, ...(next.replacementOf ? { replacementOf: next.replacementOf } : {}), ...(next.fiscalCorrection ? { fiscalCorrection: next.fiscalCorrection } : {}), ...(correctionPayload ? { correctionRequestId: correctionPayload.correctionRequestId, correctionRequestedAt: correctionPayload.correctionRequestedAt, supersedesRequestId: correctionPayload.supersedesRequestId,
           ...(next.correctionOriginal ? { expectedPatch: correctionPayload.expectedPatch, beforePatch: correctionPayload.beforePatch } : {}), photoPatch: correctionPayload.photoPatch, evidencePatch: correctionPayload.evidencePatch } : {}), base: next.base, contract: next.contract, team: next.team, crewLeader: next.crewLeader, occurrenceNumber: next.occurrenceNumber,
         expectedPhotoIndexes: normalizePhotoStates(next.photoStates).filter((photo) => photo.localReady || photo.confirmed).map((photo) => photo.photoIndex),
+        knownPhotoKeys: Object.fromEntries(normalizePhotoStates(next.photoStates).filter(photo => photo.uploadKey).map(photo => [photo.photoIndex, photo.uploadKey])),
         occurrenceTypes: next.occurrenceTypes, otherOccurrenceType: next.otherOccurrenceType,
         pgPostRemoved: next.pgPostRemoved, pgPostInstalled: next.pgPostInstalled,
         pgConductorStart: next.pgConductorStart, pgConductorEnd: next.pgConductorEnd,
@@ -1790,7 +1935,7 @@ async function performSyncSingleRecord(recordId, notify = true, fiscalKey = '') 
         transformer: next.transformer, services: serializeServicesForBackend(next.services), materials: serializeMaterialsForBackend(next.materials),
         totalServices: correctionPayload ? Number(next.totalServices) : occurrenceTotal(next.services), goalPercentage: dailyGoalProjection(dailyTotalExcludingRecord, correctionPayload ? Number(next.totalServices) : occurrenceTotal(next.services)).percentage,
         observation: next.observation
-      }, APP_VERSION); }
+      }, APP_VERSION, next.attempts > 1 || next.serverConfirmed ? 'queue_retry' : 'new_form'); }
       catch (error) {
         if (!ambiguousMutationError(error) && !(fieldCreate && error?.code === 'DATA_COMMIT_UNCONFIRMED')) throw error;
         next.syncPhase = 'confirming'; await save();
@@ -1897,6 +2042,7 @@ async function performSyncSingleRecord(recordId, notify = true, fiscalKey = '') 
 async function syncAll(notify = false) {
   const requestSession = session;
   if (syncRunning || !requestSession || requestSession.role !== 'field' || !navigator.onLine || (typeof updateApplying !== 'undefined' && updateApplying)) return;
+  if (typeof updateHandoff !== 'undefined' && updateHandoff?.target === APP_VERSION) return;
   syncRunning = true; setBusy(elements.syncNowButton, true, 'Sincronizando…');
   try {
     const owned = (await getAllRecords()).filter(record => sameUser(record.user, requestSession.user) && canQueueRetry(record, !notify));
@@ -2482,7 +2628,8 @@ async function loadRecordIntoForm(record) {
   fieldServiceSnapshot = record.registeredAt || record.serverConfirmed || record.correctionMode ? normalizeServices(record.audit?.pendingServices || record.services).map((service) => ({ ...service })) : [];
   const services = record.services.map((service, index) => ({ ...service, lineId: service.lineId || (fieldServiceSnapshot.length ? `historical:${record.recordId}:${index}` : generateUuid()) }));
   const materials = record.materials.map((material) => ({ ...material, lineId: material.lineId || generateUuid() })); const photoStates = record.photoStates;
-  clearPreviewUrls(); activeRecord = { ...blankRecord(), ...record, status: RECORD_STATUS.DRAFT, occurrenceTypes: normalizeOccurrenceTypes(record.occurrenceTypes), transformer: { ...blankRecord().transformer, ...(record.transformer || {}) }, transformerPhotos: { ...blankRecord().transformerPhotos, ...(record.transformerPhotos || {}) }, services, materials, photoStates: Array.from({ length: 7 }, (_, index) => photoStates[index] || { photoIndex: index + 1, confirmed: index < 5 ? Boolean(record.photos?.[index]) : Boolean(index === 5 ? record.transformerPhotos?.removed : record.transformerPhotos?.installed), localReady: false, serverUrl: index < 5 ? record.photos?.[index] || '' : index === 5 ? record.transformerPhotos?.removed || '' : record.transformerPhotos?.installed || '', uploadKey: '', replacePending: false }) };
+  const defaults = blankRecord(record.recordId);
+  clearPreviewUrls(); activeRecord = { ...defaults, ...record, status: RECORD_STATUS.DRAFT, occurrenceTypes: normalizeOccurrenceTypes(record.occurrenceTypes), transformer: { ...defaults.transformer, ...(record.transformer || {}) }, transformerPhotos: { ...defaults.transformerPhotos, ...(record.transformerPhotos || {}) }, services, materials, photoStates: Array.from({ length: 7 }, (_, index) => photoStates[index] || { photoIndex: index + 1, confirmed: index < 5 ? Boolean(record.photos?.[index]) : Boolean(index === 5 ? record.transformerPhotos?.removed : record.transformerPhotos?.installed), localReady: false, serverUrl: index < 5 ? record.photos?.[index] || '' : index === 5 ? record.transformerPhotos?.removed || '' : record.transformerPhotos?.installed || '', uploadKey: '', replacePending: false }) };
   if (fieldServiceSnapshot.length && !Array.isArray(activeRecord.audit?.pendingServices)) activeRecord.audit = { ...activeRecord.audit, pendingServices: fieldServiceSnapshot.map((service) => ({ ...service })) };
   renderFieldCorrectionBanner(activeRecord);
   if (!activeRecord.contract) activeRecord.contract = contractForBase(activeRecord.base);
@@ -3403,7 +3550,7 @@ async function openMonitoring(section, recordId = '') {
   const revision = sessionRevision;
   try {
     if (!monitorController) {
-      monitorImport ||= import('./supervisor-monitoring.js?v=2026.11.26.3').catch(error => { monitorImport = null; throw error; });
+      monitorImport ||= import('./supervisor-monitoring.js?v=2026.11.30.1').catch(error => { monitorImport = null; throw error; });
       const { createSupervisorMonitoring } = await monitorImport;
       if (sessionRevision !== revision) return;
       monitorController ||= createSupervisorMonitoring({ getSession: () => session, getRevision: () => sessionRevision, onDetail: openMonitoredOccurrence, onAuthFailure: logout });

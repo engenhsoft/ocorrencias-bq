@@ -1,10 +1,9 @@
-import { confirmedCompatibility, healthCheck, incompatibleActions } from './api.js?v=2026.11.26.3';
-import { APP_VERSION } from './core.js?v=2026.11.26.3';
+import { compareReleaseVersions, confirmedCompatibility, healthCheck, incompatibleActions, releaseRequiresUpdate } from './api.js?v=2026.11.30.1';
+import { APP_VERSION } from './core.js?v=2026.11.30.1';
 
 export const API_CONTRACT = 'OCORRENCIAS-BQ-CORRECTION-PERSISTENCE-v12';
 const releasePattern = /^\d{4}\.\d{2}\.\d{2}\.\d{1,4}$/;
-const newerRelease = (version, current) => releasePattern.test(version || '') &&
-  version.localeCompare(current, 'en', { numeric: true }) > 0;
+const newerRelease = (version, current) => compareReleaseVersions(version, current) === 1;
 
 export function classifyCompatibility({ client, backend, published, waiting, worker, assets, localSchema }) {
   const blocked = incompatibleActions(backend?.compatibility, client);
@@ -12,11 +11,12 @@ export function classifyCompatibility({ client, backend, published, waiting, wor
   const update = newerRelease(published?.version, client.version) || newerRelease(waiting, client.version)
     || newerRelease(worker, client.version);
   const policy = backend?.compatibility;
+  const mandatory = releaseRequiresUpdate(policy?.release, client.version);
   const confirmed = policy?.schema === 1 && Array.isArray(policy.acceptedContracts) && Array.isArray(policy.localSchemas)
     || !policy && backend?.contract === client.contract;
   const state = blocked.length || assetMismatch ? 'ATUALIZAÇÃO NECESSÁRIA' : update ? 'ATUALIZAÇÃO DISPONÍVEL'
     : confirmed ? 'ATUALIZADO' : 'VERSÃO NÃO CONFIRMADA';
-  return { state, blocked, assetMismatch };
+  return { state, blocked, assetMismatch, mandatory, release: policy?.release || null };
 }
 
 export function currentWorkerVersion(worker) {
@@ -36,7 +36,7 @@ async function publishedRelease() {
     const response = await fetch('./release-info.json', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
     if (!response.ok) return null;
     const item = await response.json();
-    if (!releasePattern.test(item.version) || typeof item.contract !== 'string') return null;
+    if (!item || !releasePattern.test(item.version) || typeof item.contract !== 'string') return null;
     return item;
   } catch { return null; }
 }
@@ -77,7 +77,7 @@ export function createCompatibilityView({ schema, onUpdate, onChecked }) {
     dialog.querySelector('#compatibilityState').textContent = state;
     dialog.querySelector('#compatibilityBlocked').textContent = last?.blocked.length
       ? 'Operações remotas incompatíveis: ' + last.blocked.join(', ') + '. O armazenamento local continua disponível.' : '';
-    update.hidden = !waiting;
+    update.hidden = !waiting && !last?.mandatory && !newerRelease(last?.worker, client.version);
   };
   async function check(force = false) {
     if (pending) return pending;
@@ -93,15 +93,17 @@ export function createCompatibilityView({ schema, onUpdate, onChecked }) {
       ]);
       last = { backend, published, worker, localSchema, ...classifyCompatibility({ client, backend, published,
         waiting: nextWorker || (waiting ? published?.version : ''), worker, assets, localSchema }) };
+      last.waitingVersion = nextWorker;
       if (waiting && last.state !== 'ATUALIZAÇÃO NECESSÁRIA') last.state = 'ATUALIZAÇÃO DISPONÍVEL';
-      draw(); onChecked?.(); return last;
+      if (!backend && last.state === 'VERSÃO NÃO CONFIRMADA') checkedAt = Date.now() - 270000;
+      draw(); onChecked?.(last); return last;
     })();
     pending = task;
     try { return await task; } finally { if (pending === task) pending = null; }
   }
   buttons.forEach(button => button.addEventListener('click', () => { draw(); dialog.showModal(); void check(); }));
   dialog.querySelector('#compatibilityCheck').addEventListener('click', () => void check(true));
-  update.addEventListener('click', () => { dialog.close(); onUpdate(); });
+  update.addEventListener('click', () => { dialog.close(); onUpdate(last); });
   draw();
   return { check, offer: worker => { waiting = worker; if (last && last.state !== 'ATUALIZAÇÃO NECESSÁRIA') last.state = 'ATUALIZAÇÃO DISPONÍVEL'; draw(); void check(true); } };
 }

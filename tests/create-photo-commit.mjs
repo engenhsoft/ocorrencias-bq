@@ -135,8 +135,16 @@ test('correcao com contrato numerico mantem releitura, fingerprint e receipt COM
   const payload={...before,observation:'corrigida',correctionRequestId:key(9),correctionRequestedAt:'',expectedPhotoIndexes:[1,2,3]};
   const result=h.submit(payload);assert.equal(result.status,'AGUARDANDO_SUPERVISOR');assert.equal(result.record.observation,'corrigida');assert.equal(result.record.audit.lastCorrectionSubmission.phase,'COMPLETE');assert.ok(result.record.audit.lastCorrectionSubmission.dataVerifiedAt);
 });
-test('fingerprint, fotos, publicacao e batching permanecem byte a byte; correcao mantem releitura e exige delta',()=>{
-  for(const name of ['correctionFingerprint_','photoSlotConfirmed_','recordReadyForSupervisorValues_','readPublicPhotoReferencesBatch_','publicPhotoReferencesFromBatch_','cachedPublicPhotosForRows_','supervisorCorrectRecord_','supervisorAction_'])assert.equal(extract(fixed,name),extract(baseline,name),name);
+test('fingerprint, fotos, decisões e persistência da correção preservam as garantias anteriores',()=>{
+  for(const name of ['correctionFingerprint_','photoSlotConfirmed_','recordReadyForSupervisorValues_','readPublicPhotoReferencesBatch_','publicPhotoReferencesFromBatch_','cachedPublicPhotosForRows_','supervisorAction_'])assert.equal(extract(fixed,name),extract(baseline,name),name);
+  const correction = extract(fixed,'supervisorCorrectRecord_');
+  const previousCorrection = extract(baseline,'supervisorCorrectRecord_');
+  if (fixed.includes('const BQ_DUPLICATE_ARCHIVED')) {
+    const guarded = `    bqAssertNotArchived_(found.values);\n    const official = sheet_(APP.officialSheet);\n    if (uniqueCorrectionRow_(official, recordId)) throw apiError_('PUBLICATION_IN_PROGRESS', 'A publicação precisa ser reconciliada antes de editar este registro.');\n`;
+    const identity = '    bqAssertOperationalIdentity_(recordId, bqWorkFromModel_(model), pending, official);\n';
+    assert.ok(correction.includes(guarded) && correction.includes(identity));
+    assert.equal(correction.replace(guarded,'').replace(identity,'').replace('uniqueCorrectionRow_(pending, recordId)','findRowById_(pending, recordId)'),previousCorrection);
+  } else assert.equal(correction,previousCorrection);
   assert.match(extract(fixed,'finishCorrection_'), /CORRECTION_DATA_UNCONFIRMED/);
   assert.match(extract(fixed,'finishCorrection_'), /assertCorrectionRow_/);
   assert.match(extract(fixed,'prepareCorrectionReceipt_'), /NO_CORRECTION_CHANGES/);

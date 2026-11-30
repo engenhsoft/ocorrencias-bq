@@ -1,7 +1,9 @@
-import { escapeHtml, formatDateTime, normalizeOccurrenceTypes, normalizePhotoStates, RECORD_STATUS } from './core.js?v=2026.11.26.3';
+import { escapeHtml, formatDateTime, normalizeOccurrenceTypes, normalizePhotoStates, RECORD_STATUS } from './core.js?v=2026.11.30.1';
 
 const text = value => escapeHtml(String(value ?? ''));
 const syncable = new Set([RECORD_STATUS.PENDING, RECORD_STATUS.SYNCING_DATA, RECORD_STATUS.SYNCING_PHOTOS, RECORD_STATUS.ERROR]);
+const requiresReview = new Set(['CORRECTION_DEADLINE_EXPIRED', 'RECORD_REMOVED', 'DATA_COMMIT_CONFLICT',
+  'OCCURRENCE_IDENTITY_CONFLICT', 'OCCURRENCE_ALREADY_PUBLISHED', 'OCCURRENCE_DUPLICATE_ARCHIVED']);
 export const partiallyConfirmed = record => record.syncProgress?.dataConfirmed === true || record.serverConfirmed === true;
 
 export function catalogQueueIssue(record) {
@@ -16,8 +18,9 @@ export function prioritizeQueue(records) {
 }
 
 export function canQueueRetry(record, automatic = false) {
-  return !['CORRECTION_DEADLINE_EXPIRED', 'RECORD_REMOVED', 'DATA_COMMIT_CONFLICT'].includes(record.lastSyncError?.code)
-    && syncable.has(record.status) && (!automatic || (!catalogQueueIssue(record) && (record.attempts || 0) < 3));
+  return !requiresReview.has(record.lastSyncError?.code)
+    && syncable.has(record.status) && (!automatic || (!catalogQueueIssue(record) &&
+      ((record.attempts || 0) < 3 || record.lastSyncError?.code === 'CLIENT_UPDATE_REQUIRED')));
 }
 
 export function synchronizationQueueState(record, { online, busy = false, localSlots }) {
@@ -36,7 +39,7 @@ export function synchronizationQueueState(record, { online, busy = false, localS
     : busy ? record.syncPhase === 'photos' ? 'SINCRONIZANDO FOTOS' : record.syncPhase === 'confirming' ? 'AGUARDANDO CONFIRMAÇÃO' : 'ENVIANDO DADOS'
       : catalogIssue?.reason ? 'REVISÃO DE SERVIÇO' : error ? 'ERRO RECUPERÁVEL' : data ? 'DADOS CONFIRMADOS' : 'SALVO LOCALMENTE';
   const action = complete ? 'Envio confirmado' : !online ? 'Aguardar conexão'
-    : record.lastSyncError?.code === 'DATA_COMMIT_CONFLICT' ? 'Revisar divergência'
+    : requiresReview.has(record.lastSyncError?.code) ? 'Conferir com o Supervisor'
       : !busy && catalogIssue ? catalogIssue.reason ? 'Revisar serviço ' + catalogIssue.serviceIndex : 'Conferir catálogo'
       : busy && record.syncPhase === 'confirming' ? 'Conferir recibo do servidor' : next && data ? 'Foto ' + next.photoIndex
         : data ? 'Conferir recibo do servidor' : 'Confirmar dados no servidor';

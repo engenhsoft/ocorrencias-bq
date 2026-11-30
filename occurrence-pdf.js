@@ -1,4 +1,4 @@
-import { formatCurrency, formatNumber, statusLabel } from './core.js?v=2026.11.26.3';
+import { formatCurrency, formatNumber, statusLabel } from './core.js?v=2026.11.30.1';
 
 function documentDateTime(value) {
   if (!value) return 'Não informada';

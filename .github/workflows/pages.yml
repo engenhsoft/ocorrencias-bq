@@ -3,6 +3,8 @@ name: Publicar OCORRÊNCIAS B&Q
 on:
   push:
     branches: ["main"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
@@ -11,18 +13,15 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.event.pull_request.number || 'main' }}
   cancel-in-progress: true
 
 jobs:
-  deploy:
+  verify:
     timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
-    env:
-      PAGES_ARTIFACT_NAME: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
     steps:
       - name: Obter frontend
         uses: actions/checkout@v4
@@ -68,9 +67,25 @@ jobs:
       - name: Validar release PWA
         timeout-minutes: 2
         run: node tests/pwa-release.mjs
+      - name: Validar identidade operacional e bloqueio de versão
+        timeout-minutes: 2
+        run: node --test tests/occurrence-integrity.mjs tests/monitoring-contract.mjs
       - name: Validar integridade estática
         timeout-minutes: 2
         run: node tests/static-audit.mjs
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: verify
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    env:
+      PAGES_ARTIFACT_NAME: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Obter a revisão validada
+        uses: actions/checkout@v4
       - name: Configurar GitHub Pages
         uses: actions/configure-pages@v5
         with:

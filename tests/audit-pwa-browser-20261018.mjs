@@ -13,8 +13,8 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-let chromium;
-try { ({ chromium } = createRequire(import.meta.url)('playwright')); }
+let chromium, webkit;
+try { ({ chromium, webkit } = createRequire(import.meta.url)('playwright')); }
 catch { throw new Error('QA opcional requer Playwright: npm install --no-save --package-lock=false playwright'); }
 const runFile = promisify(execFile);
 const root = path.resolve(process.env.OCCBQ_FRONTEND_SOURCE || fileURLToPath(new URL('../', import.meta.url)));
@@ -35,19 +35,30 @@ async function snapshot(read) {
   const version = worker.match(/WORKER_VERSION = '([^']+)'/)?.[1];
   assert.ok(version, 'Service Worker release');
   const hashes = Object.fromEntries(['index.html', 'service-worker.js', 'core.js', 'db.js'].map(name => [name, createHash('sha256').update(files[name]).digest('hex')]));
-  return { files, version, hashes, assetCount: names.size };
+  const buildId = files['core.js'].toString('utf8').match(/APP_BUILD = '([^']+)'/)?.[1];
+  return { files, version, buildId, hashes, assetCount: names.size };
 }
 // Every served byte is frozen before launch so parallel repository edits cannot
 // change the running fixture or its recorded source hashes.
 const snapshots = { before: await snapshot(baselineFile), after: await snapshot(candidateFile) };
 assert.notEqual(snapshots.before.version, snapshots.after.version, 'Lifecycle test requires two different releases');
-const syntheticVersion = snapshots.after.version.replace(/\d+$/, revision => String(Number(revision) + 1));
-snapshots.next = { ...snapshots.after, version: syntheticVersion, files: Object.fromEntries(Object.entries(snapshots.after.files).map(([name, bytes]) => [name,
-  /\.(?:js|html)$/.test(name) ? Buffer.from(bytes.toString('utf8').replaceAll(snapshots.after.version, syntheticVersion)) : bytes])) };
+function nextRelease(increment) {
+  const { version, files } = snapshots.after;
+  const target = version.replace(/\d+$/, revision => String(Number(revision) + increment));
+  return { ...snapshots.after, version: target, files: Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name,
+    /\.(?:js|html|css)$/.test(name) ? Buffer.from(bytes.toString('utf8').replaceAll(version, target)) : bytes])) };
+}
+snapshots.next = nextRelease(1);
+snapshots.required = nextRelease(2);
+snapshots.activeDraft = nextRelease(3);
+const syntheticVersion = snapshots.next.version;
+const contract = 'OCORRENCIAS-BQ-CORRECTION-PERSISTENCE-v12';
 const mime = name => name.endsWith('.js') ? 'application/javascript' : name.endsWith('.css') ? 'text/css' : name.endsWith('.png') ? 'image/png' : name.endsWith('.webmanifest') ? 'application/manifest+json' : 'text/html';
 let phase = 'before';
-const requests = { before: 0, after: 0, next: 0 };
+const requests = { before: 0, after: 0, next: 0, required: 0, activeDraft: 0 };
 let refuseSourceNetwork = false, refusedOfflineRequests = 0;
+let blockedAsset = '', mandatory = false;
+let fieldFixture = false;
 const server = createServer((request, response) => {
   // Chromium's network emulation and this independent server gate ensure that
   // an offline assertion cannot accidentally succeed by downloading source.
@@ -57,8 +68,9 @@ const server = createServer((request, response) => {
   const name = pathname.slice('/ocorrencias-bq/'.length) || 'index.html';
   if (name === 'release-info.json') {
     response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    response.end(JSON.stringify({ version: snapshots[phase].version, contract: 'OCORRENCIAS-BQ-CORRECTION-PERSISTENCE-v12' })); return;
+    response.end(JSON.stringify({ version: snapshots[phase].version, contract, buildId: snapshots[phase].buildId, localSchema: 1 })); return;
   }
+  if (name === blockedAsset) { response.writeHead(503).end(); return; }
   const bytes = snapshots[phase].files[name];
   if (!bytes) { response.writeHead(404); response.end(); return; }
   requests[phase]++;
@@ -69,8 +81,9 @@ const evidence = { suite: 'audit-pwa-browser-20261018', executedAt: new Date().t
   scope: 'Chromium lifecycle and offline only; localhost; synthetic UUID/slot/uploadKey/Blob; no Safari/iPhone physical validation',
   productionWrites: 0, baselineCommit, baselineVersion: snapshots.before.version, candidateVersion: snapshots.after.version,
   sources: { before: snapshots.before.hashes, after: snapshots.after.hashes }, tests: [] };
-let executablePath = process.env.OCCBQ_CHROMIUM_EXECUTABLE;
-if (!executablePath) { try { await access('/usr/bin/chromium'); executablePath = '/usr/bin/chromium'; } catch { /* Use Playwright's configured browser. */ } }
+const engine = process.env.OCCBQ_QA_ENGINE === 'webkit' ? webkit : chromium;
+let executablePath = engine === webkit ? process.env.OCCBQ_WEBKIT_EXECUTABLE : process.env.OCCBQ_CHROMIUM_EXECUTABLE;
+if (!executablePath && engine === chromium) { try { await access('/usr/bin/chromium'); executablePath = '/usr/bin/chromium'; } catch { /* Use Playwright's configured browser. */ } }
 let browser, context;
 let pageNetwork;
 const external = [];
@@ -82,13 +95,25 @@ async function check(name, run) {
 try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`, appUrl = origin + '/ocorrencias-bq/';
-  browser = await chromium.launch({ ...(executablePath ? { executablePath } : {}), headless: true, args: ['--no-sandbox'] });
-  evidence.browser = browser.version(); context = await browser.newContext();
+  browser = await engine.launch({ ...(executablePath ? { executablePath } : {}), headless: true, ...(engine === chromium ? { args: ['--no-sandbox'] } : {}) });
+  evidence.browser = browser.version(); evidence.engine = engine.name();
+  context = await browser.newContext(process.env.OCCBQ_QA_MOBILE ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : {});
   await context.route('**/*', route => {
     if (new URL(route.request().url()).origin === origin) return route.continue();
     if (route.request().url().startsWith('https://script.google.com/macros/') && route.request().method() === 'GET') {
+      const release = snapshots[phase];
+      const compatibility = { schema: 1, acceptedContracts: [contract], operationContracts: {}, localSchemas: [1] };
+      if (mandatory) compatibility.release = { latestVersion: release.version, minimumSupportedVersion: release.version, mandatoryUpdate: true,
+        buildId: release.buildId, apiContract: contract, localSchema: 1, publishedAt: '2026-11-30T13:30:00Z' };
       return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' },
-        body: JSON.stringify({ ok: true, version: snapshots.after.version, contract: 'OCORRENCIAS-BQ-CORRECTION-PERSISTENCE-v12' }) });
+        body: JSON.stringify({ ok: true, version: snapshots.after.version, contract, compatibility }) });
+    }
+    if (fieldFixture && route.request().url().startsWith('https://script.google.com/macros/') && route.request().method() === 'POST') {
+      const { action } = route.request().postDataJSON();
+      const fixtures = { getTeamDirectory: { entries: [] }, listMine: { records: [] }, getDailyTeamProduction: { totalSent: 0 },
+        getOperationalSummary: { available: false } };
+      return route.fulfill({ status: 200, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' },
+        json: { ok: true, ...fixtures[action] } });
     }
     external.push(new URL(route.request().url()).origin); return route.abort();
   });
@@ -163,23 +188,22 @@ try {
   await check('Offline reload serves the new release shell and matching core from its Service Worker', async () => {
     refuseSourceNetwork = true;
     await context.setOffline(true);
-    pageNetwork = await context.newCDPSession(page);
-    await pageNetwork.send('Network.overrideNetworkState', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+    if (engine === chromium) pageNetwork = await context.newCDPSession(page);
+    await pageNetwork?.send('Network.overrideNetworkState', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForFunction(version => document.querySelector('#loginAppVersion')?.textContent === `v${version}`, newVersion);
     assert.equal(await page.evaluate(async version => (await import(`./core.js?v=${version}`)).APP_VERSION, newVersion), newVersion);
     // Reloading a worker-controlled navigation can replace its renderer.
-    await pageNetwork.send('Network.overrideNetworkState', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
-    await page.waitForFunction(() => navigator.onLine === false);
-    assert.equal(await page.evaluate(() => navigator.onLine), false);
+    await pageNetwork?.send('Network.overrideNetworkState', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 });
+    if (engine === chromium) await page.waitForFunction(() => navigator.onLine === false);
   });
   await check('The preserved UUID and Blob remain readable after the offline reload', async () => {
     assert.equal(await readFixture(newVersion), true);
   });
   await check('Safe update waits for a shared synchronization lock in another tab', async () => {
     refuseSourceNetwork = false; await context.setOffline(false);
-    await pageNetwork.send('Network.overrideNetworkState', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-    await pageNetwork.detach();
+    await pageNetwork?.send('Network.overrideNetworkState', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await pageNetwork?.detach();
     const working = await context.newPage(); await working.goto(appUrl);
     await working.evaluate(async () => {
       await new Promise(ready => {
@@ -199,6 +223,75 @@ try {
     await page.waitForFunction(version => document.querySelector('#loginAppVersion')?.textContent === 'v' + version, syntheticVersion);
     assert.equal(await readFixture(syntheticVersion), true);
     await working.close();
+  });
+  await check('Falha de asset impede ativação e mantém o IndexedDB acessível', async () => {
+    blockedAsset = 'styles.css'; phase = 'required';
+    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).update());
+    await page.waitForFunction(async () => {
+      const registration = await navigator.serviceWorker.getRegistration();
+      return !registration.installing && !registration.waiting;
+    });
+    assert.equal(await page.locator('#loginAppVersion').textContent(), 'v' + syntheticVersion);
+    assert.equal(await readFixture(syntheticVersion), true);
+    assert.equal(await page.locator('#updateDialog[open]').count(), 0);
+    blockedAsset = '';
+  });
+  await check('Atualização exigida ao entrar preserva cinco blobs e todas as chaves e ativa uma vez', async () => {
+    const expected = await page.evaluate(async ({ version, id }) => {
+      const db = await import(`./db.js?v=${version}`);
+      let record = await db.putRecord({ recordId: id, user: 'Campo FIXTURE', status: 'PENDENTE_ENVIO', observation: 'cinco fotos pendentes',
+        photoStates: Array.from({ length: 7 }, (_, index) => ({ photoIndex: index + 1, confirmed: false, uploadKey: '' })) });
+      const keys = [];
+      for (let index = 1; index <= 5; index++) {
+        const key = crypto.randomUUID(); keys.push(key);
+        record = (await db.putPhotoAndRecord(record, index, new Blob(['photo-' + index], { type: 'image/jpeg' }), key)).record;
+      }
+      return keys;
+    }, { version: syntheticVersion, id: '33333333-3333-4333-8333-333333333333' });
+    mandatory = true;
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    if (await page.locator('#loginAppVersion').textContent() !== 'v' + snapshots.required.version) {
+      await page.locator('#updateTitle').getByText('ATUALIZAÇÃO NECESSÁRIA').waitFor();
+      await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).update());
+    }
+    const target = snapshots.required.version;
+    await page.waitForFunction(version => document.querySelector('#loginAppVersion')?.textContent === `v${version}`, target);
+    await page.getByText('Aplicativo atualizado com sucesso. Seus dados foram preservados.').waitFor();
+    const preserved = await page.evaluate(async ({ version, id }) => {
+      const db = await import(`./db.js?v=${version}`), record = await db.getRecord(id);
+      return { uuid: record.recordId, status: record.status, photos: await Promise.all((await db.getPhotosForRecord(id)).map(async photo => [photo.photoIndex, photo.uploadKey, await photo.blob.text()])) };
+    }, { version: target, id: '33333333-3333-4333-8333-333333333333' });
+    assert.equal(preserved.uuid, '33333333-3333-4333-8333-333333333333');
+    assert.equal(preserved.status, 'PENDENTE_ENVIO');
+    assert.deepEqual(preserved.photos.sort((left, right) => left[0] - right[0]), expected.map((key, index) => [index + 1, key, 'photo-' + (index + 1)]));
+    assert.equal(await readFixture(target), true);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(version => document.querySelector('#loginAppVersion')?.textContent === `v${version}`, target);
+    assert.equal(await page.locator('#updateDialog[open]').count(), 0);
+  });
+  await check('Atualização restaura o mesmo rascunho que estava aberto no formulário', async () => {
+    fieldFixture = true;
+    const user = 'Campo Rascunho Fixture';
+    const token = Buffer.from(JSON.stringify({ role: 'field', user, exp: Date.now() + 600000 })).toString('base64url') + '.fixture';
+    const previous = snapshots.required.version;
+    const target = snapshots.activeDraft.version;
+    await page.evaluate(({ user, token, previous, target }) => {
+      localStorage.setItem('ocorrencias-bq-session-v1', JSON.stringify({ role: 'field', user, token }));
+      for (const version of [previous, target]) localStorage.setItem('ocorrencias-bq-update-notice-seen-' + version, '1');
+    }, { user, token, previous, target });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('#occurrenceNumber').fill('RASCUNHO-GUARDADO-001');
+    await page.locator('#draftIdBadge').waitFor();
+    const originalId = (await page.locator('#draftIdBadge').textContent()).replace(/^ID /, '');
+    phase = 'activeDraft';
+    await page.evaluate(async () => {
+      window.dispatchEvent(new Event('online'));
+      await (await navigator.serviceWorker.getRegistration()).update();
+    });
+    await page.waitForFunction(version => document.querySelector('#loginAppVersion')?.textContent === `v${version}`, target);
+    await page.getByText('Aplicativo atualizado com sucesso. Seus dados foram preservados.').waitFor();
+    assert.equal(await page.locator('#occurrenceNumber').inputValue(), 'RASCUNHO-GUARDADO-001');
+    assert.equal(await page.locator('#draftIdBadge').textContent(), 'ID ' + originalId);
   });
 } catch (error) { evidence.failure = error.message; }
 finally {
